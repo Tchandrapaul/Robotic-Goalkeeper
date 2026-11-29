@@ -19,17 +19,31 @@ class BallGeometry:
         reference=np.mean(np.asarray(calibration['floor_points_m']),axis=0)
         if (self.p@np.array([*reference,0,1]))[2]<0:self.p=-self.p
         self.history=deque(maxlen=10)
+        self.image_history=deque(maxlen=30)
+        self.motion_center_px=float(settings.get('motion_center_min_px',6.))
+        self.motion_radius_px=float(settings.get('motion_radius_min_px',3.))
+        self.motion_sigma=float(settings.get('motion_confidence_sigma',4.))
         self.last=None
+        self.radius_filt=None
+        self.on_floor=True
+        self.floor_enter_m=float(settings.get('floor_enter_m',.12))   # size-based height below this -> treat as on the floor
+        self.floor_exit_m=float(settings.get('floor_exit_m',.30))     # ...and above this -> airborne
+        self.retained=None;self.coasting=False;self.drop_retained=False
+        self.retain_s=settings.get('trajectory_retain_s',1.5)   # max time to coast on a retained trajectory
+        self.radius_alpha=settings.get('radius_smooth_alpha',1.) # 1 = off (ball_tracking.py already filters radius); lower = extra depth smoothing
         self.reason='Waiting for measured outline'
 
-    def reset(self):
-        self.history.clear();self.last=None
+    def reset(self,full=False):
+        self.history.clear();self.image_history.clear();self.last=None;self.radius_filt=None
+        if full:self.retained=None;self.coasting=False;self.on_floor=True
 
     def estimate(self, detection, frame_shape):
         if (frame_shape[1],frame_shape[0])!=self.image_size:
             self.reason='Resolution mismatch - recalibrate';return None
         u,v,r=detection['x'],detection['y'],detection['radius']
         if r<8:return None
+        self.radius_filt=r if self.radius_filt is None else self.radius_filt+self.radius_alpha*(r-self.radius_filt)
+        r=self.radius_filt
         q=self.h@np.array([u,v,1.])
         if abs(q[2])<1e-8:return None
         ground=np.array([q[0]/q[2],q[1]/q[2],0.])
@@ -40,13 +54,47 @@ class BallGeometry:
         singular=np.linalg.svd(jacobian,compute_uv=False)
         floor_radius=self.radius*np.sqrt(singular[0]*singular[1])
         scale=np.sign(image[2])*floor_radius/r
-        position=self.camera+scale*(ground-self.camera)
+        by_size=self.camera+scale*(ground-self.camera)    # depth from apparent size (needed in the air)
+        # A ball on the floor has a known height, so the ray through its center pixel pins its position
+        # without using the outline radius at all. Size-based depth is very sensitive to outline error
+        # (a patterned ball flips between inner and outer circles), so it's only used for airborne balls.
+        # Hysteresis stops the two methods from alternating near the switch height.
+        floor_t=1.-self.radius/self.camera[2]
+        by_floor=self.camera+floor_t*(ground-self.camera)
+        z_size=by_size[2] if np.isfinite(by_size).all() else -np.inf
+        if self.on_floor:
+            if z_size>self.radius+self.floor_exit_m:self.on_floor=False
+        elif z_size<self.radius+self.floor_enter_m:
+            self.on_floor=True
+        position=by_floor if self.on_floor else by_size
         if not np.isfinite(position).all() or abs(position[0])>3 or not .05<position[1]<6 or not self.radius-.08<position[2]<3:
-            self.reason='Size/depth inconsistent - holding';return None
+            self.reason=(f'Geometry rejected: x={position[0]:+.2f} y={position[1]:+.2f} z={position[2]:+.2f} m; r={r:.1f}px');return None
         position[2]=max(self.radius,position[2])
         return position
 
-    def update(self,detection,frame_shape,now):
+    def motion_supported(self):
+        """Require visible motion above a pixel floor and fitted noise uncertainty.
+        A longer image-only window catches slow movement without extending the
+        short 3D velocity fit. Optical flow does not establish a new shot.
+        """
+        if len(self.image_history)<4:return False
+        samples=np.asarray(self.image_history,float)
+        t=samples[:,0]-samples[-1,0];span=-t[0]
+        if span<.06:return False
+        centered=t-t.mean();ss=centered@centered
+        if ss<1e-9:return False
+        values=samples[:,1:];slope=centered@values/ss
+        residual=values-(values.mean(0)+centered[:,None]*slope)
+        noise=np.sqrt(np.sum(residual**2,axis=0)/max(1,len(t)-2))
+        change=slope*span;uncertainty=noise*span/np.sqrt(ss)
+        center_ok=(np.linalg.norm(change[:2])>=self.motion_center_px and
+                   np.linalg.norm(change[:2])>self.motion_sigma*np.linalg.norm(uncertainty[:2]))
+        # A ball coming toward the camera grows; shrinking radius alone isn't approach evidence.
+        radius_ok=change[2]>=max(self.motion_radius_px,self.motion_sigma*uncertainty[2])
+        return bool(center_ok or radius_ok)
+
+    def _core(self,detection,frame_shape,now):
+        self.drop_retained=False
         if self.history and now-self.history[-1][0]>.25:self.reset()
         if detection is not None and detection.get('measured'):
             position=self.estimate(detection,frame_shape)
@@ -58,6 +106,10 @@ class BallGeometry:
                 if dt<=0:return None,None,None
                 if np.linalg.norm(position-self.history[-1][1])>max(.20,15*dt):
                     self.reset() # New motion/outline; require fresh velocity rather than extrapolate.
+            while self.image_history and now-self.image_history[0][0]>.5:
+                self.image_history.popleft()
+            if detection.get('source')=='outline':
+                self.image_history.append((now,detection['x'],detection['y'],detection['radius']))
             self.history.append((now,position))
             self.last=position
             self.reason=('Optical-flow size -> estimated 3D' if detection.get('source')=='optical_flow' else 'Measured outline -> estimated 3D')
@@ -68,6 +120,10 @@ class BallGeometry:
         times=np.array([a[0] for a in self.history]);positions=np.array([a[1] for a in self.history])
         latest=positions[-1].copy();age=now-times[-1]
         if len(times)<4 or times[-1]-times[0]<.06:return latest,None,None
+        if not self.motion_supported():
+            self.reason+=' | insufficient motion evidence'
+            self.drop_retained=True
+            return latest,None,None
         t=times-times[-1]
         air=bool(np.median(positions[-3:,2])>self.radius+.06)
         gravity=9.81 if air else 0.
@@ -86,15 +142,42 @@ class BallGeometry:
         if pos[2]<self.radius-.02:
             self.reason='Possible bounce - waiting for fresh observations';return latest,None,None
         if velocity[1]>=-.08:
-            self.reason+=' | not approaching';return pos,None,None
+            self.reason+=' | not approaching';self.drop_retained=True;return pos,None,None
         arrival=-pos[1]/velocity[1]
         if not .02<arrival<=2:
             self.reason+=' | outside prediction horizon';return pos,None,None
         target=pos+velocity*arrival;target[2]-=.5*gravity*arrival*arrival
         if target[2]<self.radius:
-            self.reason='Bounce before goal - no extrapolation through bounce';return pos,None,None
+            self.reason='Bounce before goal - no extrapolation through bounce';self.drop_retained=True;return pos,None,None
         self.reason+= ' | AIR estimate' if air else ' | rolling estimate'
+        self._fit=dict(vel=velocity.copy(),air=air)
         return pos,target,float(arrival)
+
+
+    def update(self,detection,frame_shape,now):
+        """Same outputs as before, plus trajectory retention: once an intercept has been predicted, keep
+        coasting on it (physics only) while the ball is off camera/occluded, until it should have arrived."""
+        self.coasting=False
+        measured=detection is not None and bool(detection.get('measured'))
+        pos,target,arrival=self._core(detection,frame_shape,now)
+        if target is not None:
+            self.retained=dict(t=now,pos=np.array(pos,float),target=np.array(target,float),arrival=float(arrival),**self._fit)
+            return pos,target,arrival
+        r=self.retained
+        if r is None:return pos,target,arrival
+        if measured:
+            # A fresh observation that fails the shot checks supersedes retained physics.
+            self.retained=None
+            return pos,target,arrival
+        age=now-r['t'];remaining=r['arrival']-age
+        if self.drop_retained or age>self.retain_s or remaining<-.15:
+            self.retained=None;return pos,target,arrival
+        gravity=9.81 if r['air'] else 0.
+        coast=r['pos']+r['vel']*age;coast[2]-=.5*gravity*age*age
+        coast[2]=max(coast[2],self.radius)
+        self.coasting=True
+        self.reason='Coasting on retained trajectory (ball not currently measured)'
+        return coast,r['target'],max(0.,remaining)
 
 
 def paddle_target(target, current, settings, arrival=None):

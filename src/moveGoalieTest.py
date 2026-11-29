@@ -13,9 +13,9 @@ PULSES_PER_REV = 1600 # adjusted by switches on stepper driver
 center_position = 90.0 #paddle set at 90 degrees
 min_position = 0.0
 max_position = 180.0
-START_HZ = 180.0 #pulses per second, (HZ x 60)/PULSES_PER_REV, 6.75RPM
-ACCEL_HZ_PER_SEC = 12000.0 #acceleration of pulse frequency per second
-PULSES_PER_BATCH = 12 #sends 12 pulses at current frequency
+START_HZ = 200.0 #pulses per second, (HZ x 60)/PULSES_PER_REV, 6.75RPM  #WAS 180
+ACCEL_HZ_PER_SEC = 20000.0 #acceleration of pulse frequency per second  #WAS 12000
+PULSES_PER_BATCH = 12 #sends 12 pulses at current frequency             #WAS 12
 max_rpm = 150.0
 
 HOST = "0.0.0.0"

@@ -5,7 +5,7 @@ import time
 from pathlib import Path
 
 import cv2
-from camera_setup import configure_camera_timing
+from camera_setup import configure_camera_timing, lock_camera_image, tune_exposure
 import numpy as np
 
 LABELS = ('NEAR LEFT', 'NEAR RIGHT', 'FAR RIGHT', 'FAR LEFT')
@@ -106,7 +106,7 @@ def load_saved_placement(path):
         return None, None
 
 
-def main(camera=0, output=None):
+def main(camera=0, output=None, settings=None):
     print('Lay notebook flat: 8 inches across goal, 10.5 inches toward kicker.')
     print('Guide is only a search area. Do not resize the notebook to match it.')
     print('ENTER confirms and saves the outline; SPACE reviews; M selects corners manually.')
@@ -119,6 +119,10 @@ def main(camera=0, output=None):
     cap.set(cv2.CAP_PROP_FPS, 60)
     cap.set(cv2.CAP_PROP_BUFFERSIZE, 4)
     configure_camera_timing(camera)
+    for _ in range(45):
+        cap.read()
+    lock_camera_image(camera, settings)
+    tune_exposure(cap,camera,settings)
     window = 'Notebook floor calibration'
     frozen, probe, dragging = None, None, None
     points = []
@@ -257,4 +261,17 @@ def main(camera=0, output=None):
 
 
 if __name__ == '__main__':
-    main()
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('camera', type=int, nargs='?', default=0)
+    parser.add_argument('--camera-auto', action='store_true')
+    parser.add_argument('--settings', type=Path, default=Path(__file__).resolve().parents[1]/'config/live_settings.json')
+    parser.add_argument('--output', type=Path)
+    args = parser.parse_args()
+    try:
+        settings = json.loads(args.settings.read_text()) if args.settings.exists() else {}
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
+    if args.camera_auto:
+        settings['camera_auto'] = True
+    raise SystemExit(0 if main(camera=args.camera, output=args.output, settings=settings) else 1)

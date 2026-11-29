@@ -1,150 +1,372 @@
-# Robotic-Goalkeeper
+# Robotic Goalkeeper
 
-CV pipeline for a robotic goalie that detects an incoming soccer ball and predicts where to block it.
+Experimental EGN4060C pivot goalie. A Linux PC captures the ball, estimates its
+trajectory, previews paddle movement, and sends target angles over UDP. A
+Raspberry Pi drives the stepper using a continuous acceleration/braking planner.
 
-## Setup
+The current calibration workflow uses ball-color calibration and an 8 × 10.5-inch
+notebook for floor mapping. Camera position is entered in local settings.
+Single-camera airborne estimates and interception accuracy remain experimental.
 
-```
+## 1. Set up the vision PC
+
+Run commands from the repository folder. The camera tools use Linux V4L2 and
+open desktop windows. Use a desktop session for vision and calibration.
+
+```bash
+sudo apt install python3-venv v4l-utils
 python3 -m venv .venv
-source .venv/bin/activate      # Windows: .venv\Scripts\activate
-pip install -r requirements.txt
+source .venv/bin/activate
+python -m pip install -r requirements.txt
 ```
 
-## Step 1: Calibrate the ball's color
+For an existing environment in the parent folder, activate it instead:
 
-Lighting affects this a lot, so calibrate in the same room/lighting you'll actually test in.
-
+```bash
+source ../.venv/bin/activate
 ```
+
+All subsequent PC commands use `python3` from the activated environment.
+
+Create local geometry settings once, preserving any existing setup:
+
+```bash
+test -f config/live_settings.json || cp config/live_settings.example.json config/live_settings.json
+```
+
+Edit the local file to match the actual assembly. All geometry values use meters.
+
+| Setting | Meaning |
+| --- | --- |
+| `ball_diameter_m` | Actual ball diameter |
+| `camera_center_m` | `[x, y, z]` camera lens position relative to the blocking-line origin |
+| `goal_width_m`, `goal_height_m` | Inside goal dimensions |
+| `pivot_height_m` | Shaft center height above the playing surface |
+| `paddle_length_m`, `paddle_width_m` | Full paddle dimensions |
+| `paddle_below_pivot_m` | Distance from pivot to the paddle's lower end |
+| `angle_min_deg`, `angle_max_deg` | Vision/simulation target range |
+| `preview_speed_deg_s` | Simulated paddle speed |
+
+The origin is at floor level directly beneath the paddle pivot on the blocking
+line. X is image-right, Y points toward the shooter, and Z points upward. A camera
+behind the blocking line has negative Y. The receiver applies its own angle limits.
+The example dimensions require verification for each assembly.
+
+### Camera placement
+
+The camera can be placed at different distances from the blocking plane. Enter
+its actual lens position in `camera_center_m`, measured in meters from the floor
+point directly beneath the paddle pivot on the blocking plane:
+
+- X measures sideways displacement, positive toward image-right.
+- Y measures distance toward the shooter. Behind the blocking plane is negative.
+- Z measures lens height above the playing surface.
+
+For example, a centered camera lens 20 inches behind the blocking plane and
+42 inches above the playing surface uses:
+
+```json
+"camera_center_m": [0.0, -0.508, 1.0668]
+```
+
+Measure from the camera lens. After changing its position, update these values
+and run `python3 src/live_goalie.py --calibrate`. A tilt-only change also requires
+floor recalibration. Keep the camera fixed after calibration. Notebook calibration
+provides the floor mapping; camera position must still be supplied in settings.
+
+**Returning from ArUco experiments:** run notebook calibration again before
+tracking. The current code uses raw camera pixels and manually entered camera
+position. An old `aruco_single_v2` floor file contains a mapping for corrected
+pixels and must be replaced by a fresh notebook calibration.
+
+## 2. Calibrate and run on the PC
+
+Run both calibration steps followed by tracking:
+
+```bash
+python3 src/live_goalie.py --ball-calibrate --calibrate
+```
+
+The color window opens first. Click a colored patch inside the ball to sample
+its color, then adjust HSV sliders as needed. Aim for the ball's colored regions
+to appear white in the mask while the background stays mostly black. S saves,
+Q cancels. The green outline provides a preview using the current detector.
+
+Next place a measured **8 × 10.5-inch notebook** flat on the floor. Put its
+8-inch edge across the goal and its near edge toward the camera. Exclude spirals
+from the rectangle. Initial placement prompts use inches and ask for:
+
+- Near-edge distance forward from the paddle's blocking line.
+- Notebook center's sideways offset, with zero centered and image-right positive.
+
+The guide box is an image search area. The physical measurements establish the
+floor coordinates. Reuse the same notebook location on later runs or press E
+to change its placement. After moving or tilting the camera, recalibrate the
+floor and update `camera_center_m` if the lens position changed.
+
+| Notebook control | Action |
+| --- | --- |
+| Enter or S | Confirm/save a valid detected or reviewed outline |
+| Space | Freeze the detected outline for review |
+| M | Select corners manually |
+| Drag corners | Correct a frozen outline |
+| R | Return to live view |
+| E | Request new placement measurements on save |
+| Q | Cancel |
+
+After calibration, select a tracking region covering the floor approach and the
+space for airborne balls. Calibration cancellation exits the integrated run.
+Previous floor calibration is backed up when a replacement is saved.
+
+### Common launch commands
+
+```bash
+# Reuse saved settings and calibrations, with simulation
+python3 src/live_goalie.py
+
+# Calibrate a new ball, then track
+python3 src/live_goalie.py --ball-calibrate
+
+# Recalibrate the floor after a camera move
+python3 src/live_goalie.py --calibrate
+
+# Use another ball profile
+python3 src/live_goalie.py --config config/pink_ball.json
+
+# Use another camera index
+python3 src/live_goalie.py --camera 2
+
+# Restore automatic camera image controls
+python3 src/live_goalie.py --camera-auto
+
+# Calibrate both and send commands to the Pi
+python3 src/live_goalie.py --ball-calibrate --calibrate --pi-ip PI_IP
+
+# Normal PC-to-Pi run with saved calibration
+python3 src/live_goalie.py --config config/hsv_config.json --pi-ip PI_IP
+```
+
+Replace `PI_IP` with the Pi's address. The development setup used `192.168.68.93`.
+
+### All live tracker options
+
+| Option | Default / behavior |
+| --- | --- |
+| `--config PATH` | Ball HSV JSON, default `config/hsv_config.json` |
+| `--settings PATH` | Geometry/camera JSON, default `config/live_settings.json` |
+| `--calibration PATH` | Floor JSON, default `config/floor_calibration.json` |
+| `--camera N` | Camera index, default 0 |
+| `--ball-calibrate` | Color calibration first, saving to `--config` |
+| `--calibrate` | Notebook calibration before tracking, saving to `--calibration` |
+| `--camera-auto` | Automatic exposure, white balance and focus; skips brightness tuning |
+| `--pi-ip ADDRESS` | Enable UDP output to that Pi |
+| `--motor-port PORT` | UDP destination port, default 5005 |
+| `-h`, `--help` | Show available options |
+
+This revision's CLI has no ArUco, lens-calibration, fast-intercept or timing-log
+options. Use the table above when launching this checkout.
+
+### Tracking controls and diagnostics
+
+| Key | Action |
+| --- | --- |
+| Q | Quit |
+| R | Reselect tracking area and reset tracking/geometry history |
+| M | Toggle color-mask window |
+| S | Save a snapshot set in `snapshots/` |
+
+Snapshots include the camera view, overlay, mask, simulation and state JSON.
+Automatic loss captures also save short groups around tracking failures. Wait
+for the saved message when collecting diagnostics. These files are ignored by Git.
+
+FOLLOW aims toward the current estimated position. INTERCEPT aims toward a
+predicted crossing. HOLD indicates no usable target. The drawing is a simulation;
+physical paddle position requires observation. Retained trajectories can continue
+sending commands briefly through detection loss. Lens distortion is uncorrected.
+
+## 3. Set up the Pi and network
+
+The PC and Pi need connectivity over UDP port 5005 and synchronized system clocks.
+Find each machine's address on that machine:
+
+```bash
+hostname -I
+```
+
+On Ubuntu, SSH can provide terminal access to the Pi:
+
+```bash
+sudo apt install openssh-server
+sudo systemctl enable --now ssh
+```
+
+From the PC:
+
+```bash
+ssh USERNAME@PI_IP
+```
+
+Use the Pi's account credentials. The development account was
+`kevin2796@192.168.68.93`. Motor control needs Python 3 and `lgpio` on the Pi.
+On Ubuntu with the packaged library available:
+
+```bash
+sudo apt install python3-lgpio
+python3 -c "import lgpio; print(lgpio.__file__)"
+```
+
+Use the Pi's working GPIO environment and permissions. If using a virtual
+environment, create it with `--system-site-packages` to access the apt-installed
+library. Run the receiver from `~/Robotic-Goalkeeper` or your actual repo path.
+The motor-only receiver imports standard Python modules and `lgpio`.
+
+Copy the complete motor dependency set from the PC when deploying manually:
+
+```bash
+scp src/{vision_motor_receiver,vision_link,continuous_goalie,moveGoalieTest}.py USERNAME@PI_IP:~/Robotic-Goalkeeper/src/
+```
+
+If SSH key authentication is unavailable, add `-o PubkeyAuthentication=no` to
+`ssh` or `scp` and enter the Pi account password in the terminal.
+
+## 4. Run the motor receiver
+
+Confirm the driver settings and wiring match these code assumptions:
+
+| Signal | BCM GPIO | Physical header pin |
+| --- | --- | --- |
+| Pulse | 18 | 12 |
+| Direction | 23 | 16 |
+
+The pulse scale is **1600 pulses/revolution**. The software uses **90° as vertical**.
+The current receiver uses manual centering and has no switch-based homing or
+physical limit monitoring. Angle is estimated from commanded pulses.
+
+Start with the receiver's default dry run on the Pi:
+
+```bash
+python3 src/vision_motor_receiver.py --pc-ip LAPTOP_IP
+```
+
+`LAPTOP_IP` is the address of the computer running CV or the manual sender.
+The receiver ignores packets from other addresses.
+
+For physical movement, use the established manual centering procedure. With motor
+power off, align the paddle at 90°, clear the travel area, then power on and type
+CENTERED at the prompt. Keep the power cutoff accessible.
+
+```bash
+python3 src/vision_motor_receiver.py --pc-ip LAPTOP_IP --rpm 5 --live
+```
+
+The local source currently sets `LOW, HIGH = 45., 135.` in
+`src/vision_motor_receiver.py`. Targets are clamped to that range. Compare this
+file with the deployed Pi copy before transferring it, particularly if the Pi
+has a different tested range. Software range changes require verified physical
+clearance and stopping margin.
+
+| Receiver option | Default / behavior |
+| --- | --- |
+| `--pc-ip ADDRESS` | Required allowed sender IP |
+| `--port PORT` | 5005 |
+| `--live` | Enable GPIO after the centering prompt; omitted means dry run |
+| `--chip N` | Explicit GPIO chip; otherwise autodetect |
+| `--rpm NUMBER` | Peak RPM, default 60; accepted CLI range 5–300 |
+| `--accel NUMBER` | Positive pulse-frequency acceleration, default 20000 Hz/s |
+| `-h`, `--help` | Show options |
+
+Accepted parameter ranges are software validation limits, not verified hardware
+performance. The continuous planner accelerates, brakes and retargets during
+movement. HOLD or expired packets request braking. Ctrl-C stops the receiver;
+the driver can retain holding torque afterward.
+
+The sender normally updates at up to 20 Hz. Packets expire after 250 ms, and
+clock mismatch can cause rejection. The receiver locks to the first valid sender
+session. Restart and recenter the receiver when restarting or changing sender
+programs. Use one motor receiver at a time and a trusted local network.
+
+## 5. Manual angle tests
+
+Start the same Pi receiver, then run this on the PC:
+
+```bash
+python3 src/udp_angle_sender.py --pi-ip PI_IP
+```
+
+Type an angle between 0 and 180. The sender repeats it until changed. H requests
+HOLD, and Q quits. The receiver applies its configured range. Stop the CV sender
+before starting manual control, and restart the receiver for the new session.
+
+Sender options are `--pi-ip ADDRESS` (required), `--port PORT` (default 5005), and
+`--help`. Keep speed and travel within the physically tested setup.
+
+## 6. Standalone calibration and older test programs
+
+```bash
+# Color only, default camera 0
 python3 src/calibrate_color.py
-```
 
-Point the camera at the ball. Drag the trackbars until the `mask` window shows
-the ball as a solid white blob and everything else black (ignore small
-speckles). Press `s` to save, `q` to quit.
+# Camera 2, saving a separate ball profile
+python3 src/calibrate_color.py 2 --output config/my_ball.json
 
-## Step 2: Track the ball live
-
-```
-python3 src/ball_tracker.py
-```
-
-Uses the saved calibration to find the ball each frame, draws a circle on it,
-a trail of recent positions, and the current FPS. Press `q` to quit.
-
-If detection is jittery or picks up the wrong thing:
-- Re-run calibration with tighter HSV bounds.
-- Raise `min_area` in `config/hsv_config.json` if it's picking up small noise.
-- Use a ball color that contrasts strongly with the floor/background — this
-  matters more than any code tweak.
-
-## Roadmap (what's next)
-
-1. **Color-based detection** (done above) — fast, simple, good enough if the
-   ball has a distinct, consistent color.
-2. **Camera-to-real-world calibration** — figure out the mapping from pixel
-   coordinates to real-world distance (e.g. cm along the goal line), so
-   "ball at pixel x=400" becomes "ball is 30cm left of center."
-3. **Trajectory prediction** — use several recent (position, timestamp) pairs
-   to fit a line/curve and extrapolate where the ball will cross the goal
-   line, and roughly when.
-4. **Actuator interface** — send the predicted position to whatever is
-   controlling the goalie's movement (serial to an Arduino, a socket, etc.),
-   early enough for it to actually move in time.
-5. **(Optional) Upgrade detection** — if color thresholding isn't reliable
-   enough (bad lighting, ball color similar to background), move to a small
-   trained object detector (e.g. YOLO) instead of HSV masking.
-
-Steps 2-4 depend on the physical goal setup and actuator hardware, so we'll
-tackle those once that's in place.
-
-## Experimental camera-to-paddle preview
-
-This branch adds `src/live_goalie.py` alongside the original tracker. It uses
-color-seeded ball outlines, short optical-flow/prediction bridges, approximate
-single-camera 3D estimation, and a simulated paddle. It does not command a motor
-or implement GPIO homing. The roadmap above describes the original baseline;
-these additions are experimental implementations of calibration and prediction.
-
-### Setup and calibration
-
-Use the existing Python environment and requirements. Camera capture currently
-uses Linux V4L2. Install `v4l-utils` if `v4l2-ctl` is missing; the runner uses it
-to disable dynamic frame rate on each launch when the camera supports it.
-A requested 60 FPS is not a guarantee of delivered frame rate.
-
-```bash
-cp config/live_settings.example.json config/live_settings.json
-```
-
-Edit the local settings for your actual ball diameter, camera position, goal,
-and paddle dimensions (meters). The example uses a 6-inch ball and a centered
-camera 30 inches above the floor; its 4.5-inch paddle shaft offset is provisional.
-The preview speed is an assumption, not a measured motor limit.
-
-Calibrate color for your own ball and lighting with the existing color tool.
-Back up shared HSV settings before saving over them; `--config` below can select
-an alternative HSV JSON without changing the shared file.
-
-```bash
+# Notebook floor only
 python3 src/calibrate_floor.py
+
+# Camera 2, saving a separate floor profile
+python3 src/calibrate_floor.py 2 --output config/my_floor.json
+
+# Probe camera indices and save diagnostic images
+python3 src/camera_check.py
+
+# Original standalone color tracker
+python3 src/ball_tracker.py
+
+# Older stop/start motor test in dry run
+python3 src/moveGoalieTest.py --dry-run
+
+# Separate homing-controller simulation
+python3 src/move_goalie.py --dry-run
 ```
 
-Keep the camera fixed. Place a measured 8-by-10.5-inch notebook flat on the floor,
-with the 8-inch edge across the goal and the near edge toward the camera.
-Exclude spirals from the detected rectangle. Press Enter to confirm; Space
-allows review and corner adjustment, and M allows manual selection.
-The first setup asks for the near-edge distance from the blocking line and the
-notebook center's sideways offset (zero if centered, image-right positive).
-These are physical measurements, not distances inferred from the guide box.
-On subsequent runs, use the same physical location or press E to change it.
-Recalibrate after moving or tilting the camera. The standalone tool uses camera 0; integrated calibration uses `--camera`.
+Both calibration programs accept positional `camera` (default 0), `--output PATH`,
+`--settings PATH` and `--camera-auto`. Defaults are the shared HSV file or local
+floor file respectively. The original `ball_tracker.py` runs on camera 0 and accepts Q to quit.
+`camera_check.py` scans its configured index range.
 
-### Run and capture a problem
+`moveGoalieTest.py` accepts `--port`, `--max-rpm` (default 10, range 10–150),
+`--chip`, and `--dry-run`. Its classes/constants are also dependencies of the
+current continuous controller, so keep the file.
 
-```bash
-python3 src/live_goalie.py --config config/hsv_config.json
-```
+`move_goalie.py` accepts `--port`, `--max-rpm` (default 60, range 10–150),
+`--chip`, and `--dry-run`. Its live path automatically homes using BCM17/24,
+assumes switch reference angles, and implements limit recovery. Keep it as
+experimental homing work until the actual switch assembly is verified.
 
-Select a tracking rectangle that includes the ball's floor path AND airborne
-path. `--camera`, `--settings`, and `--calibration` select alternative inputs;
-use `--help` for details. Floor calibration must match the camera and resolution.
+`udp_angle_receiver.py` is an older receiver. It imports `move_goalie.Goalie` but
+does not establish `position_known`, so movement fails with the current class.
+Use `vision_motor_receiver.py` for the working PC-to-Pi workflow. Its legacy
+options are `--port`, `--max-rpm`, `--chip`, and `--dry-run`.
 
-- Q: quit.
-- R: reselect tracking area and reset tracking history.
-- M: show/hide the color mask.
-- S: save one snapshot set: camera, overlay, mask, simulated paddle, and state JSON.
+## Files and troubleshooting
 
-Snapshots go into `snapshots/` and are ignored by Git. Capture both successful
-and failed tracking and describe what the ball was doing when sharing a set.
-These controls belong to `live_goalie.py`; the original tracker is separate.
-
-FOLLOW points the preview toward the estimated current ball location even when
-there is no predicted crossing. INTERCEPT uses a predicted goal-line crossing.
-HOLD indicates no usable command. Following does not prove a shot can be blocked.
-
-### Current limits
-
-Single-camera airborne depth depends on the detected ball size and measured
-geometry. Fast kicks, occlusion, similar-colored objects, and inaccurate outlines
-can still break tracking. Prediction bridges are deliberately brief; a drawn
-trajectory is not a new measurement. Floor mapping does not correct lens distortion.
-The simulation does not establish real motor travel time, switch behavior, floor
-clearance, or successful physical interception. Local calibration and snapshots
-are intentionally excluded from the branch.
-
-### Recalibrate and track in one launch
-
-```bash
-python3 src/live_goalie.py --config config/pink_ball.json --calibrate
-```
-
-`--calibrate` opens notebook calibration first, then starts tracking after a
-successful save. Omit it to reuse saved calibration. Q cancels calibration and
-exits without starting tracking with an old mapping. `--camera` and
-`--calibration` apply to both calibration and tracking.
-
-Keep the notebook in its previously measured floor location or press E to edit
-its placement. Moving/tilting the camera requires a new calibration. If its
-height or position relative to the blocking line changes, also update
-`camera_center_m` in your local geometry settings; notebook calibration does not
-measure camera height automatically. Existing calibration is backed up on save.
+- Keep all imported modules in `src/`, including `moveGoalieTest.py`.
+- `config/hsv_config.json` is tracked shared ball calibration. Saving over it
+  changes the team's default. Use another profile with `--output`/`--config`
+  when needed. `config/pink_ball.json` is an optional example.
+- Local geometry, floor/lens calibration backups, snapshots and Python caches
+  are ignored. Keep local `code*.zip` source snapshots out of commits.
+- If the Pi prints nothing, check `--pc-ip` against the laptop address, PC
+  `--pi-ip` against the Pi address, matching ports, clock synchronization and
+  network/firewall rules. The receiver prints periodic rejection diagnostics.
+- If the camera is unavailable, close other camera apps and check its index
+  using `v4l2-ctl --list-devices` or `camera_check.py`.
+- Capture requests 1280 × 720 MJPG at 60 FPS. Check delivered/capture FPS in the
+  terminal. Dynamic frame-rate control is disabled at startup when supported.
+- For dark or blurry images, improve lighting and inspect the exposure report.
+  `--camera-auto` restores automatic controls. Local camera settings can specify
+  `camera_exposure_time`, `camera_gain`, `camera_max_exposure`,
+  `camera_target_brightness`, `camera_white_balance_k`, `camera_focus`,
+  `camera_lock_white_balance` and `camera_lock_focus`. Exposure control values
+  use the device's units; the startup report also prints milliseconds.
+- If tracking works but physical movement differs from the preview, check the
+  receiver's range, speed, acceleration, manual reference and driver pulse scale.

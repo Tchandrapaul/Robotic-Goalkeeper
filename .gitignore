@@ -9,3 +9,6 @@ snapshots/
 config/live_settings.json
 config/floor_calibration*.json
 config/floor_calibration*.tmp
+
+config/camera_lens*.json
+config/camera_lens*.tmp
