@@ -172,7 +172,7 @@ def tune_exposure(cap, camera_index=0, settings=None):
         return False
     fps = cap.get(cv2.CAP_PROP_FPS) or 60.
     lo, hi = controls[exposure].get('min', 3), controls[exposure].get('max', 2047)
-    hi = min(hi, int(settings.get('camera_max_exposure', 9000./fps)))   # units of 100 us; 90% of a frame
+    hi = min(hi, int(min(settings.get('camera_max_exposure', 40), 9000./fps)))   # units of 100 us; 90% of a frame
     target = float(settings.get('camera_target_brightness', 115))
     has_gain = 'gain' in controls and 'camera_gain' not in settings
     gmin, gmax = (controls['gain'].get('min', 0), controls['gain'].get('max', 255)) if 'gain' in controls else (0, 0)
@@ -194,11 +194,11 @@ def tune_exposure(cap, camera_index=0, settings=None):
         if abs(mean-target) <= 8:
             break
         ratio = target/max(mean, 1.)
-        if ratio > 1:                         # too dark: exposure first, then gain
-            if exp < hi:
-                exp = min(hi, max(exp+1, int(exp*min(ratio, 4.))))
-            elif has_gain and gain < gain_cap:
+        if ratio > 1:                         # too dark: gain first, then exposure
+            if has_gain and gain < gain_cap:
                 gain = min(gain_cap, max(gain+1, int(max(gain, 1)*min(ratio, 2.))))
+            elif exp < hi:
+                exp = min(hi, max(exp+1, int(exp*min(ratio, 4.))))
             else:
                 break
         else:                                 # too bright: gain first, then exposure
@@ -216,3 +216,23 @@ def tune_exposure(cap, camera_index=0, settings=None):
         print('CAMERA WARNING: image is still dark at the exposure/gain limits. Add light, or raise '
               'camera_max_exposure (slower shutter = more blur) in live_settings.json.', flush=True)
     return abs(mean-target) <= 25
+
+def read_camera_profile(camera_index=0):
+    """Save actual locked UVC values, never assumed requested values."""
+    controls = _list_controls(f'/dev/video{camera_index}') or {}
+    for aliases, expected in [(('auto_exposure', 'exposure_auto'), 1),
+                              (('white_balance_automatic', 'white_balance_temperature_auto'), 0),
+                              (('focus_automatic_continuous', 'focus_auto'), 0)]:
+        name = _first(controls, *aliases)
+        if name is None or controls[name].get('value') != expected:
+            return None
+    profile = {}
+    for setting, aliases in [('camera_exposure_time', ('exposure_time_absolute', 'exposure_absolute')),
+                             ('camera_gain', ('gain',)),
+                             ('camera_white_balance_k', ('white_balance_temperature',)),
+                             ('camera_focus', ('focus_absolute',))]:
+        name = _first(controls, *aliases)
+        if name is None or 'value' not in controls[name]:
+            return None
+        profile[setting] = controls[name]['value']
+    return profile

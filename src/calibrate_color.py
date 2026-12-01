@@ -22,7 +22,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from camera_setup import configure_camera_timing, lock_camera_image, tune_exposure
+from camera_setup import configure_camera_timing, lock_camera_image, tune_exposure, read_camera_profile
 
 DEFAULT_OUTPUT = Path(__file__).resolve().parents[1]/'config/hsv_config.json'
 KEYS = ('h_min', 'h_max', 's_min', 's_max', 'v_min', 'v_max')
@@ -35,6 +35,10 @@ def main(camera_index=0, output=None, settings=None):
         existing = json.loads(output.read_text())
     except (OSError, ValueError):
         existing = {}
+    settings = dict(settings or {})
+    if not settings.get('camera_auto'):
+        settings.setdefault('camera_lock_focus', True)
+        settings.setdefault('camera_lock_white_balance', True)
     start = {'h_min': 0, 'h_max': 179, 's_min': 0, 's_max': 255, 'v_min': 0, 'v_max': 255}
     start.update({k: int(existing[k]) for k in KEYS if k in existing})
 
@@ -46,7 +50,7 @@ def main(camera_index=0, output=None, settings=None):
         cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*'MJPG'))
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
-        cap.set(cv2.CAP_PROP_FPS, 60)
+        cap.set(cv2.CAP_PROP_FPS, (settings or {}).get("camera_fps", 90))
         cap.set(cv2.CAP_PROP_BUFFERSIZE, 4)
         configure_camera_timing(camera_index)
         for _ in range(45):
@@ -127,7 +131,13 @@ def main(camera_index=0, output=None, settings=None):
                 if values['s_min']>values['s_max'] or values['v_min']>values['v_max']:
                     print('Invalid S/V range; not saved.')
                     continue
+                profile = read_camera_profile(camera_index)
+                if not profile:
+                    print('Camera controls are not locked/readable. Disable --camera-auto before saving a repeatable profile.')
+                    continue
                 config = dict(existing)
+                config['camera_settings'] = profile
+                config['camera_settings']['camera_fps'] = settings.get('camera_fps', 90)
                 config.update({k: pos(k) for k in KEYS})
                 config.setdefault('min_area', 300)
                 output.parent.mkdir(parents=True, exist_ok=True)

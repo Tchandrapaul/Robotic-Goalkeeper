@@ -44,12 +44,12 @@ Edit the local file to match the actual assembly. All geometry values use meters
 | `pivot_height_m` | Shaft center height above the playing surface |
 | `paddle_length_m`, `paddle_width_m` | Full paddle dimensions |
 | `paddle_below_pivot_m` | Distance from pivot to the paddle's lower end |
-| `angle_min_deg`, `angle_max_deg` | Vision/simulation target range |
+| `angle_min_deg`, `angle_max_deg` | Legacy settings; live tracker overrides these from `src/motion_limits.py` |
 | `preview_speed_deg_s` | Simulated paddle speed |
 
 The origin is at floor level directly beneath the paddle pivot on the blocking
 line. X is image-right, Y points toward the shooter, and Z points upward. A camera
-behind the blocking line has negative Y. The receiver applies its own angle limits.
+behind the blocking line has negative Y. The live tracker and receiver share the limits in `src/motion_limits.py`.
 The example dimensions require verification for each assembly.
 
 ### Camera placement
@@ -176,17 +176,23 @@ options. Use the table above when launching this checkout.
 | S | Save a snapshot set in `snapshots/` |
 
 Snapshots include the camera view, overlay, mask, simulation and state JSON.
-Automatic loss captures also save short groups around tracking failures. Wait
+Automatic loss captures also save short groups around tracking failures. There
+is no A-key automatic-snapshot toggle in this version. Wait
 for the saved message when collecting diagnostics. These files are ignored by Git.
 
-FOLLOW aims toward the current estimated position. INTERCEPT aims toward a
-predicted crossing. HOLD indicates no usable target. The drawing is a simulation;
+FOLLOW gently aims toward the current estimated position. APPROACH uses a faster
+response when recent depth measurements consistently move toward the goal, before
+a reliable crossing prediction exists. INTERCEPT aims toward a predicted crossing.
+A predicted bounce no longer immediately clears the last blocking-angle latch;
+it may hold briefly while new observations establish the path. This does not
+predict bounce physics. HOLD indicates no usable target. The drawing is a simulation;
 physical paddle position requires observation. Retained trajectories can continue
 sending commands briefly through detection loss. Lens distortion is uncorrected.
 
 ## 3. Set up the Pi and network
 
-The PC and Pi need connectivity over UDP port 5005 and synchronized system clocks.
+The PC and Pi need connectivity over UDP port 5005. Packet acceptance does not
+require synchronized clocks.
 Find each machine's address on that machine:
 
 ```bash
@@ -223,7 +229,7 @@ The motor-only receiver imports standard Python modules and `lgpio`.
 Copy the complete motor dependency set from the PC when deploying manually:
 
 ```bash
-scp src/{vision_motor_receiver,vision_link,continuous_goalie,moveGoalieTest}.py USERNAME@PI_IP:~/Robotic-Goalkeeper/src/
+scp src/{vision_motor_receiver,vision_link,continuous_goalie,moveGoalieTest,motion_limits}.py USERNAME@PI_IP:~/Robotic-Goalkeeper/src/
 ```
 
 If SSH key authentication is unavailable, add `-o PubkeyAuthentication=no` to
@@ -259,11 +265,14 @@ CENTERED at the prompt. Keep the power cutoff accessible.
 python3 src/vision_motor_receiver.py --pc-ip LAPTOP_IP --rpm 5 --live
 ```
 
-The local source currently sets `LOW, HIGH = 45., 135.` in
-`src/vision_motor_receiver.py`. Targets are clamped to that range. Compare this
-file with the deployed Pi copy before transferring it, particularly if the Pi
-has a different tested range. Software range changes require verified physical
-clearance and stopping margin.
+The shared `src/motion_limits.py` sets `LOW, HIGH = 10.0, 170.0`, the team's
+physically tested range for this assembly. Targets are clamped to it. Keep this
+file identical on the PC and Pi; changing it requires redeploying and restarting.
+The team has also tested blocking at 120 RPM. For that established setup:
+
+```bash
+python3 src/vision_motor_receiver.py --pc-ip LAPTOP_IP --rpm 120 --live
+```
 
 | Receiver option | Default / behavior |
 | --- | --- |
@@ -280,9 +289,11 @@ performance. The continuous planner accelerates, brakes and retargets during
 movement. HOLD or expired packets request braking. Ctrl-C stops the receiver;
 the driver can retain holding torque afterward.
 
-The sender normally updates at up to 20 Hz. Packets expire after 250 ms, and
-clock mismatch can cause rejection. The receiver locks to the first valid sender
-session. Restart and recenter the receiver when restarting or changing sender
+The sender normally updates at up to 20 Hz (independent of camera FPS). The Pi
+brakes after 250 ms without a newly accepted command, using its own monotonic
+clock. Session and sequence checks reject other sessions, duplicates and reordered
+packets. They do not measure network transit delay. The receiver locks to the first
+valid sender session. Restart and recenter the receiver when restarting or changing sender
 programs. Use one motor receiver at a time and a trusted local network.
 
 ## 5. Manual angle tests
@@ -356,11 +367,12 @@ options are `--port`, `--max-rpm`, `--chip`, and `--dry-run`.
 - Local geometry, floor/lens calibration backups, snapshots and Python caches
   are ignored. Keep local `code*.zip` source snapshots out of commits.
 - If the Pi prints nothing, check `--pc-ip` against the laptop address, PC
-  `--pi-ip` against the Pi address, matching ports, clock synchronization and
+  `--pi-ip` against the Pi address, matching ports and
   network/firewall rules. The receiver prints periodic rejection diagnostics.
 - If the camera is unavailable, close other camera apps and check its index
   using `v4l2-ctl --list-devices` or `camera_check.py`.
-- Capture requests 1280 × 720 MJPG at 60 FPS. Check delivered/capture FPS in the
+- Live capture requests 1280 × 720 MJPG at 90 FPS by default; a saved ball
+  profile can override `camera_fps`. Recent testing delivered about 59 FPS. Check delivered/capture FPS in the
   terminal. Dynamic frame-rate control is disabled at startup when supported.
 - For dark or blurry images, improve lighting and inspect the exposure report.
   `--camera-auto` restores automatic controls. Local camera settings can specify
@@ -370,3 +382,40 @@ options are `--port`, `--max-rpm`, `--chip`, and `--dry-run`.
   use the device's units; the startup report also prints milliseconds.
 - If tracking works but physical movement differs from the preview, check the
   receiver's range, speed, acceleration, manual reference and driver pulse scale.
+
+
+### Repeatable green-ball camera setup
+
+Run `../.venv/bin/python src/live_goalie.py --ball-calibrate` with the taped ball.
+Saving with **s** stores the measured exposure, gain, white balance and focus in
+`camera_settings` alongside HSV. Normal launches restore these values and skip
+brightness tuning. Recalibrate when lighting or the camera changes. Calibration
+requests 720p MJPG at 90 FPS by default; delivered FPS still depends on the camera.
+Set `camera_fps` in the saved profile to 60 if needed. Initial tuning caps exposure
+at 4 ms and increases gain first; add lighting if the image is dark.
+`--camera-auto` is a temporary automatic-control override; profile saving requires
+locked controls. Existing HSV profiles still work, but lack repeatable image settings
+until calibrated again.
+
+The shared `src/motion_limits.py` defines the team's verified 10–170 degree range.
+Copy it alongside the receiver to the Pi when deploying. Manual centering is still
+required; these software limits do not provide homing or physical switch protection.
+Isolated invalid 3D measurements are skipped without immediately deleting trajectory
+history; the existing 0.25-second history timeout and explicit motion resets remain.
+
+### Demonstrated behavior and remaining limitations
+
+The team reports smoother tracking with a neon-green taped ball and successful
+physical blocks, including tests at approximately 1 m. The detector includes a
+filled, round color-silhouette fallback for weak grayscale edges. Isolated invalid
+3D measurements are skipped while the existing history timeout remains active.
+
+Fast shots, approach recognition and bouncing shots remain inconsistent. Saved
+successful clips demonstrate individual blocks, not a measured overall success
+rate. Airborne geometry, floor mapping away from the notebook and actual motor
+position are not independently validated by the preview. Receiver angle and RPM
+are commanded-motion estimates, not encoder feedback to this application.
+
+Keep the final code together with the tested local ball profile, geometry and floor
+calibration when preparing a demo. Those local files may be ignored by Git; a code
+commit alone does not preserve the complete tested setup.

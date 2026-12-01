@@ -151,6 +151,24 @@ class BallTracker:
             self.seed_cursor+=1
             seeds=[seeds[i] for i in indices]
         for sx,sy,sr,seed_contour in seeds:
+            # A uniformly taped ball can have strong chroma but weak grayscale edges.
+            # Require a filled, convex, round silhouette before proposing its outline.
+            contour = seed_contour.astype(np.float32).reshape(-1, 1, 2)
+            area = cv2.contourArea(contour)
+            perimeter = cv2.arcLength(contour, True)
+            hull_area = cv2.contourArea(cv2.convexHull(contour))
+            if (perimeter > 0 and hull_area > 0 and
+                    area >= max(100, self.config.get('min_area', 300)) and
+                    area / (np.pi * sr * sr) >= .80 and
+                    area / hull_area >= .90 and
+                    4 * np.pi * area / perimeter**2 >= .68 and
+                    sx-sr > 2 and sy-sr > 2 and sx+sr < w-2 and sy+sr < h-2):
+                yy, xx = np.ogrid[:h, :w]
+                disk = (xx-sx)**2 + (yy-sy)**2 <= sr**2
+                if np.mean(allowed[disk] > 0) >= .98:
+                    found.append(dict(x=float(sx), y=float(sy), radius=float(sr),
+                                      quality=.75, source='outline', measured=True,
+                                      color_silhouette=True))
             reach=int(min(220,max(45,2.8*sr)))
             x0,y0=max(0,int(sx)-reach),max(0,int(sy)-reach)
             x1,y1=min(w,int(sx)+reach),min(h,int(sy)+reach)
@@ -315,7 +333,7 @@ class BallTracker:
             chosen['raw_radius']=chosen['radius'];chosen['raw_x']=chosen['x'];chosen['raw_y']=chosen['y']
             if chosen['source']=='outline':
                 self.last_outline_time=now
-                refined=refine_circle(gray,chosen['x'],chosen['y'],chosen['radius'])
+                refined=None if chosen.get('color_silhouette') else refine_circle(gray,chosen['x'],chosen['y'],chosen['radius'])
                 if refined is not None:
                     chosen['x'],chosen['y'],chosen['radius']=refined;chosen['refined']=True
             if not self.history:self.filters=None

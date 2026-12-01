@@ -8,7 +8,7 @@ import uuid
 MAX_AGE = .25
 
 
-def decode_command(data, now):
+def decode_command(data, now=None):
     try:
         msg = json.loads(data)
         if not isinstance(msg, dict) or msg.get('version') != 1:
@@ -19,8 +19,6 @@ def decode_command(data, now):
             return None
         stamp = msg.get('ts')
         if type(stamp) not in (int, float) or not math.isfinite(stamp):
-            return None
-        if not -.05 <= now-stamp <= MAX_AGE:
             return None
         angle = msg.get('angle')
         if angle is not None and (type(angle) not in (int, float) or not math.isfinite(angle) or not 0 <= angle <= 180):
@@ -54,3 +52,32 @@ class VisionSender:
             self.send(None, force=True)
         finally:
             self.socket.close()
+
+
+class CommandInbox:
+    """One sender session per receiver run; freshness uses receiver monotonic time.
+
+    Sequence ordering rejects duplicates, not network transit delay. Restart the
+    receiver after restarting the sender to bind its new session.
+    """
+    def __init__(self):
+        self.session = None
+        self.sequence = -1
+        self.received = -float('inf')
+        self.command = None
+
+    def accept(self, msg, now):
+        if self.session is not None and msg['session'] != self.session:
+            return False
+        if msg['seq'] <= self.sequence:
+            return False
+        self.session = msg['session']
+        self.sequence = msg['seq']
+        self.received = now
+        self.command = msg
+        return True
+
+    def angle(self, now):
+        if self.command is None or not 0 <= now-self.received <= MAX_AGE:
+            return None
+        return self.command['angle']

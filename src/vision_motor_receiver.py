@@ -1,13 +1,12 @@
 """PC vision -> Pi receiver with continuous tracking. Dry run by default; no homing or switch protection."""
 import argparse
-import json
 import socket
 import time
 from moveGoalieTest import ACCEL_HZ_PER_SEC
 from continuous_goalie import ContinuousGoalie
-from vision_link import decode_command, MAX_AGE
+from vision_link import decode_command, CommandInbox
 
-LOW, HIGH = 45., 135.      # paddle limits in degrees
+from motion_limits import LOW, HIGH
 RETARGET_DEADBAND = .3     # ignore target changes smaller than this (degrees)
 
 
@@ -39,9 +38,7 @@ def main():
             motor = ContinuousGoalie(args.rpm, args.chip, dry_run=not args.live, accel=args.accel)
             motor.position_known = True
             motor.start()
-            session = None
-            last_seq = -1
-            command = None
+            inbox = CommandInbox()
             last_target = None
             last_print = time.monotonic()
             rx = {'ok': 0, 'wrong_ip': 0, 'bad': 0, 'last_ip': None, 'offset': None}
@@ -59,23 +56,16 @@ def main():
                         rx['wrong_ip'] += 1
                         rx['last_ip'] = address[0]
                         continue
-                    msg = decode_command(data, time.time())
+                    msg = decode_command(data)
                     if msg is None:
                         rx['bad'] += 1
-                        try:   # how far off is the sender's clock from ours?
-                            rx['offset'] = time.time()-float(json.loads(data)['ts'])
-                        except (ValueError, TypeError, KeyError, UnicodeError):
-                            pass
+                        continue
+                    if not inbox.accept(msg, time.monotonic()):
                         continue
                     rx['ok'] += 1
-                    if session is None:
-                        session = msg['session']
-                    if msg['session'] != session or msg['seq'] <= last_seq:
-                        continue
-                    last_seq = msg['seq']
-                    command = msg
-                if command is not None and command['angle'] is not None and -.05 <= time.time()-command['ts'] <= MAX_AGE:
-                    target = max(LOW, min(HIGH, command['angle']))
+                angle = inbox.angle(time.monotonic())
+                if angle is not None:
+                    target = max(LOW, min(HIGH, angle))
                     if last_target is None or abs(target-last_target) >= RETARGET_DEADBAND:
                         motor.set_target_angle(target)
                         last_target = target
@@ -90,8 +80,7 @@ def main():
                     if rx['wrong_ip']:
                         print(f"  !! {rx['wrong_ip']} packets from {rx['last_ip']} ignored: use --pc-ip {rx['last_ip']}", flush=True)
                     if rx['bad']:
-                        off = '?' if rx['offset'] is None else f"{rx['offset']:+.2f}s"
-                        print(f"  !! {rx['bad']} packets rejected; PC clock is behind the Pi by {off} (must be within 0.25s)", flush=True)
+                        print(f"  !! {rx['bad']} malformed packets rejected in total", flush=True)
                 time.sleep(.005)
         except KeyboardInterrupt:
             print('Stopped. Recenter before restarting.')

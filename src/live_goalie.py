@@ -12,7 +12,8 @@ import numpy as np
 from ball_tracking import BallTracker
 from loss_capture import LossCapture
 from ball_geometry import BallGeometry, preview_command
-from camera_setup import configure_camera_timing, lock_camera_image, tune_exposure
+from camera_setup import configure_camera_timing, lock_camera_image, tune_exposure, read_camera_profile
+from motion_limits import LOW, HIGH
 from tracking_area import select_tracking_area, area_mask
 
 
@@ -121,6 +122,7 @@ def main():
     if not 1 <= args.motor_port <= 65535:parser.error('Motor port must be 1-65535')
     try:
         settings=json.loads(args.settings.read_text())
+        settings.update(angle_min_deg=LOW, angle_max_deg=HIGH)
         if args.camera_auto:settings["camera_auto"]=True
         if args.ball_calibrate:
             from calibrate_color import main as calibrate_ball
@@ -129,6 +131,7 @@ def main():
                 print('Ball calibration cancelled; tracking not started. Existing color settings kept.')
                 return
         config=json.loads(args.config.read_text())
+        if not args.camera_auto:settings.update(config.get('camera_settings', {}))
         if args.calibrate:
             from calibrate_floor import main as calibrate_notebook
             print('If camera height or position relative to the blocking line changed, update your geometry settings too.')
@@ -151,10 +154,10 @@ def main():
         if args.pi_ip:
             from vision_link import VisionSender
             sender=VisionSender(args.pi_ip,args.motor_port)
-            print("UDP enabled: preview is not motor feedback. Pi bench limits are 45-135 degrees.")
+            print("UDP enabled: preview is not motor feedback. Pi bench limits are 10-170 degrees.")
         cap.set(cv2.CAP_PROP_FOURCC,cv2.VideoWriter_fourcc(*'MJPG'))
         cap.set(cv2.CAP_PROP_FRAME_WIDTH,1280);cap.set(cv2.CAP_PROP_FRAME_HEIGHT,720)
-        cap.set(cv2.CAP_PROP_FPS,60);cap.set(cv2.CAP_PROP_BUFFERSIZE,4)
+        cap.set(cv2.CAP_PROP_FPS,settings.get("camera_fps",90));cap.set(cv2.CAP_PROP_BUFFERSIZE,4)
         configure_camera_timing(args.camera)
         for _ in range(45):cap.read()   # let auto exposure / white balance settle, then freeze them
         lock_camera_image(args.camera,settings)
@@ -195,6 +198,8 @@ def main():
                 command=latch_cmd;note='INTERCEPT (held) | '+note
             elif position is None or now-latch_t>settings.get('intercept_hold_s',.30):
                 latch_cmd=None
+            if note.startswith('FOLLOW') and geometry.approaching:
+                note='APPROACH | fast current-position aim; crossing not yet reliable'
             # FOLLOW deadband: ignore small wandering of the tracked position (a still ball jitters a few px) so the paddle
             # only moves when the aim changes by more than follow_deadband_deg. INTERCEPT is never deadbanded.
             if command is not None and note.startswith('FOLLOW'):
@@ -211,7 +216,7 @@ def main():
                 command=lost_cmd;holding=True;note=f'HOLD LAST | ball lost {now-lost_t:.2f}s ago, going to last tracked position'
             elif now-lost_t>settings.get('lost_hold_s',1.2):
                 lost_cmd=None
-            if note.startswith('INTERCEPT') or holding:
+            if note.startswith(('INTERCEPT','APPROACH')) or holding:
                 command=smoother.update(command,now,settings.get('intercept_smooth_tau_s',.02),settings.get('intercept_max_rate_deg_s',1500.))
             else:
                 # No forward velocity (ball not approaching / no motion evidence): move gently. The Pi only goes as fast as the target moves.
@@ -235,7 +240,7 @@ def main():
             sim=draw_simulation(position,target,angle,command,settings,note)
             if sender is not None:
                 cv2.rectangle(sim,(0,55),(1100,85),(0,0,0),-1)
-                cv2.putText(sim,'UDP ON | Pi bench range 45-135 deg | drawing is NOT motor feedback',(12,75),cv2.FONT_HERSHEY_SIMPLEX,.5,(0,180,255),1)
+                cv2.putText(sim,'UDP ON | Pi bench range 10-170 deg | drawing is NOT motor feedback',(12,75),cv2.FONT_HERSHEY_SIMPLEX,.5,(0,180,255),1)
             processing.append((time.monotonic()-start)*1000)
             cv2.imshow('Ball tracking - outline',canvas);cv2.imshow('Goalie simulation',sim)
             if show_mask:cv2.imshow('Color seeds',mask)

@@ -31,6 +31,7 @@ class BallGeometry:
         self.retained=None;self.coasting=False;self.drop_retained=False
         self.retain_s=settings.get('trajectory_retain_s',1.5)   # max time to coast on a retained trajectory
         self.radius_alpha=settings.get('radius_smooth_alpha',1.) # 1 = off (ball_tracking.py already filters radius); lower = extra depth smoothing
+        self.approaching=False
         self.reason='Waiting for measured outline'
 
     def reset(self,full=False):
@@ -93,19 +94,32 @@ class BallGeometry:
         radius_ok=change[2]>=max(self.motion_radius_px,self.motion_sigma*uncertainty[2])
         return bool(center_ok or radius_ok)
 
+    def approach_supported(self, now):
+        """Short-window depth trend for urgency, not a crossing prediction."""
+        recent=[(t,p[1]) for t,p in self.history if now-t<=.15]
+        if len(recent)<4 or now-recent[-1][0]>.10:return False
+        a=np.asarray(recent);t=a[:,0]-a[0,0];span=t[-1]
+        if span<.04:return False
+        design=np.column_stack((np.ones(len(t)),t))
+        fit=np.linalg.lstsq(design,a[:,1],rcond=None)[0]
+        noise=np.sqrt(np.mean((design@fit-a[:,1])**2))
+        travel=-fit[1]*span
+        return bool(fit[1]<-.25 and travel>max(.025,3*noise))
+
     def _core(self,detection,frame_shape,now):
         self.drop_retained=False
         if self.history and now-self.history[-1][0]>.25:self.reset()
         if detection is not None and detection.get('measured'):
             position=self.estimate(detection,frame_shape)
             if position is None:
-                self.reset();return None,None,None
+                self.reason='Invalid measurement skipped';return None,None,None
             if detection.get('motion_reset'):self.reset()
             if self.history:
                 dt=now-self.history[-1][0]
                 if dt<=0:return None,None,None
                 if np.linalg.norm(position-self.history[-1][1])>max(.20,15*dt):
-                    self.reset() # New motion/outline; require fresh velocity rather than extrapolate.
+                    self.reason='Position outlier skipped'
+                    return None,None,None
             while self.image_history and now-self.image_history[0][0]>.5:
                 self.image_history.popleft()
             if detection.get('source')=='outline':
@@ -148,7 +162,7 @@ class BallGeometry:
             self.reason+=' | outside prediction horizon';return pos,None,None
         target=pos+velocity*arrival;target[2]-=.5*gravity*arrival*arrival
         if target[2]<self.radius:
-            self.reason='Bounce before goal - no extrapolation through bounce';self.drop_retained=True;return pos,None,None
+            self.reason='Bounce before goal - awaiting new path';return pos,None,None
         self.reason+= ' | AIR estimate' if air else ' | rolling estimate'
         self._fit=dict(vel=velocity.copy(),air=air)
         return pos,target,float(arrival)
@@ -160,6 +174,7 @@ class BallGeometry:
         self.coasting=False
         measured=detection is not None and bool(detection.get('measured'))
         pos,target,arrival=self._core(detection,frame_shape,now)
+        self.approaching=self.approach_supported(now)
         if target is not None:
             self.retained=dict(t=now,pos=np.array(pos,float),target=np.array(target,float),arrival=float(arrival),**self._fit)
             return pos,target,arrival
