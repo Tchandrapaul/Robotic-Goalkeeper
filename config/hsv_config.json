@@ -1,9 +1,16 @@
 {
-  "h_min": 6,
-  "h_max": 22,
-  "s_min": 106,
+  "h_min": 38,
+  "h_max": 58,
+  "s_min": 51,
   "s_max": 255,
-  "v_min": 44,
+  "v_min": 28,
   "v_max": 255,
-  "min_area": 300
+  "min_area": 300,
+  "camera_settings": {
+    "camera_exposure_time": 40,
+    "camera_gain": 153,
+    "camera_white_balance_k": 4080,
+    "camera_focus": 0,
+    "camera_fps": 90
+  }
 }
